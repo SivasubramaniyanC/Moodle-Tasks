@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Assignment Planner</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:system-ui,sans-serif;max-width:720px;margin:0 auto;padding:16px}
+input,select,button{font:inherit;padding:9px;border-radius:6px;border:1px solid #8886;box-sizing:border-box}
+form input{width:100%;margin:4px 0 10px}
+button{cursor:pointer}
+.card{border:1px solid #8885;border-left:6px solid #888;border-radius:8px;padding:10px 12px;margin:8px 0}
+.overdue{border-left-color:#d33}.soon{border-left-color:#e90}.later{border-left-color:#27c}.done{border-left-color:#393;opacity:.7}
+small{opacity:.75}[hidden]{display:none!important}#msg{color:#d33}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.card{display:flex;align-items:center;gap:12px}
+.info{flex:1;min-width:0;overflow-wrap:anywhere}
+.tick{display:flex;flex-direction:column;align-items:center;gap:4px;padding:6px 8px;cursor:pointer}
+.tick input{width:34px;height:34px;margin:0;cursor:pointer}
+</style>
+</head>
+<body>
+<h1>Assignment Planner</h1>
+<p id="msg" role="alert"></p>
+
+<form id="login">
+  <label>Moodle address<input id="site" type="url" value="http://moodle.tsm.ac.in" readonly placeholder="http://moodle.tsm.ac.in" required></label>
+  <label>Username<input id="user" autocomplete="username"></label>
+  <label>Password<input id="pass" type="password" autocomplete="current-password"></label>
+  <details><summary>College uses Google/Microsoft sign-in? Use a token</summary>
+    <label>Mobile web service token<input id="tok" type="password"></label></details>
+  <p><button>Show my assignments</button></p>
+  <small>Your password passes through this site to Moodle and is not saved. A login token is saved in this browser; do not use this on a shared computer without logging out.</small>
+</form>
+
+<main id="app" hidden>
+  <div class="bar">
+    <select id="course" aria-label="Subject"></select>
+    <label><input type="checkbox" id="hide" checked> Hide completed</label>
+    <button id="refresh" type="button">Refresh</button>
+    <button id="out" type="button">Log out</button>
+    <button id="notify" type="button">Turn on notifications</button>
+  </div>
+  <p id="news" role="status"></p>
+  <p id="status"></p>
+  <div id="list"></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const store = {
+  get(){ try { return JSON.parse(localStorage.getItem('planner')) } catch { return null } },
+  set(v){ try { v ? localStorage.setItem('planner', JSON.stringify(v)) : localStorage.removeItem('planner') } catch {} }
+};
+let session = store.get(), items = [];
+// Manual ticks live only in this browser; nothing is sent to Moodle.
+let ticks = {};
+try { ticks = JSON.parse(localStorage.getItem('planner-ticks')) || {}; } catch {}
+const key = x => session.site + '|' + session.userid + '|' + x.id;
+const isDone = x => x.done || !!ticks[key(x)];
+function setTick(x, on){
+  if(on) ticks[key(x)] = true; else delete ticks[key(x)];
+  try { localStorage.setItem('planner-ticks', JSON.stringify(ticks)); } catch {}
+  render();
+}
+
+async function post(url, data){
+  let r;
+  try { r = await fetch('/api/moodle?p=' + (url.endsWith('token.php') ? 'token' : 'rest'), {method:'POST', body:new URLSearchParams(data)}); }
+  catch { throw new Error('Could not reach Moodle. Check the address and your connection; your college may also block this kind of access.'); }
+  const j = await r.json().catch(() => null);
+  if(!j) throw new Error('Moodle returned error ' + r.status);
+  if(j.error || j.exception){ const e = new Error(j.message || j.error); e.code = j.errorcode; throw e; }
+  return j;
+}
+const api = (fn, params={}) => post(session.site + '/webservice/rest/server.php',
+  {wstoken:session.token, wsfunction:fn, moodlewsrestformat:'json', ...params});
+
+function announce(){
+  let all = {};
+  try { all = JSON.parse(localStorage.getItem('planner-seen')) || {}; } catch {}
+  const who = session.site + '|' + session.userid, seen = all[who];
+  const fresh = seen ? items.filter(x => !seen.includes(x.id)) : [];
+  all[who] = [...new Set([...(seen || []), ...items.map(x => x.id)])];
+  try { localStorage.setItem('planner-seen', JSON.stringify(all)); } catch {}
+  if(!fresh.length) return;
+  const text = fresh.map(x => `${x.name} (${x.course})`).join(', ');
+  $('news').textContent = 'New: ' + text;
+  if(window.Notification && Notification.permission === 'granted') show('New Moodle assignment', text).catch(() => {});
+}
+
+const worker = navigator.serviceWorker ? navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready) : null;
+async function show(title, body){
+  if(worker) return (await worker).showNotification(title, {body});
+  new Notification(title, {body});
+}
+
+async function load(){
+  $('login').hidden = true; $('app').hidden = false; $('msg').textContent = '';
+  $('status').textContent = 'Loading assignments...';
+  try {
+    const me = await api('core_webservice_get_site_info');
+    session.userid = me.userid;
+    const data = await api('mod_assign_get_assignments');
+    items = data.courses.flatMap(c => c.assignments.map(a =>
+      ({id:a.id, cmid:a.cmid, name:a.name, course:c.fullname, due:a.duedate, done:false})));
+    let failed = 0;
+    for(let i = 0; i < items.length; i += 5){
+      $('status').textContent = `Checking submissions ${i}/${items.length}...`;
+      await Promise.all(items.slice(i, i+5).map(async x => {
+        try {
+          const s = await api('mod_assign_get_submission_status', {assignid:x.id, userid:me.userid});
+          const at = s.lastattempt || {};
+          x.done = [at.submission, at.teamsubmission].some(v => v && v.status === 'submitted');
+          if(at.extensionduedate) x.due = at.extensionduedate;
+        } catch { failed++; }
+      }));
+    }
+    items.sort((a,b) => (a.due || Infinity) - (b.due || Infinity));
+    const names = [...new Set(items.map(x => x.course))].sort();
+    $('course').replaceChildren(new Option('All subjects',''), ...names.map(n => new Option(n,n)));
+    render();
+    announce();
+    if(failed) $('msg').textContent = `Could not check submission status for ${failed} assignment(s).`;
+  } catch(e) {
+    if(e.code === 'invalidtoken') logout();
+    else { $('status').textContent = ''; }
+    $('msg').textContent = e.message;
+  }
+}
+
+function render(){
+  const now = Date.now()/1000, pick = $('course').value;
+  const shown = items.filter(x => !(x.due && x.due < now) && (!pick || x.course === pick) && !($('hide').checked && isDone(x)));
+  $('status').textContent = shown.length ? shown.length + ' assignment(s)' : 'Nothing to show.';
+  $('list').replaceChildren(...shown.map(x => {
+    const days = (x.due - now)/86400;
+    const when = !x.due ? 'No due date' : new Date(x.due*1000).toLocaleString([], {dateStyle:'medium', timeStyle:'short'});
+    const left = x.done ? 'Submitted' : ticks[key(x)] ? 'Ticked off' : !x.due ? '' : days < 0 ? 'Overdue' : days < 1 ? 'Due within 24 hours' : Math.floor(days) + ' day(s) left';
+    const d = document.createElement('div');
+    d.className = 'card ' + (isDone(x) ? 'done' : !x.due ? '' : days < 0 ? 'overdue' : days < 7 ? 'soon' : 'later');
+    const a = document.createElement('a');
+    a.textContent = x.name; a.href = `${session.site}/mod/assign/view.php?id=${x.cmid}`; a.target = '_blank'; a.rel = 'noopener';
+    const info = document.createElement('div'); info.textContent = x.course;
+    const due = document.createElement('small'); due.textContent = [when, left].filter(Boolean).join(' · ');
+    const box = document.createElement('input');
+    box.type = 'checkbox'; box.checked = isDone(x); box.disabled = x.done;
+    box.onchange = () => setTick(x, box.checked);
+    const label = document.createElement('label'); label.className = 'tick'; label.append(box, 'Done');
+    const main = document.createElement('div'); main.className = 'info'; main.append(a, info, due);
+    d.append(main, label); return d;
+  }));
+}
+
+function logout(){ session = null; items = []; store.set(null); $('app').hidden = true; $('login').hidden = false; }
+
+$('login').onsubmit = async e => {
+  e.preventDefault(); $('msg').textContent = '';
+  try {
+    const site = $('site').value.trim().replace(/\/(my|login)(\/.*)?$/, '').replace(/\/+$/, '');
+    if(!/^https?:\/\//i.test(site)) throw new Error('The address must start with http:// or https://');
+    let token = $('tok').value.trim();
+    if(!token){
+      if(!$('user').value || !$('pass').value) throw new Error('Enter your username and password, or a token.');
+      token = (await post(site + '/login/token.php',
+        {username:$('user').value, password:$('pass').value, service:'moodle_mobile_app'})).token;
+    }
+    session = {site, token}; store.set(session); $('pass').value = $('tok').value = '';
+    load();
+  } catch(err) { $('msg').textContent = err.message; }
+};
+$('course').onchange = $('hide').onchange = render;
+$('refresh').onclick = load;
+$('notify').onclick = async () => {
+  try {
+    if(await Notification.requestPermission() !== 'granted') throw 0;
+    await show('Notifications are on', 'Keep the planner open to be told about new assignments.');
+  } catch { $('news').textContent = 'This browser cannot show notifications for this page. New assignments will be listed here instead.'; }
+};
+setInterval(() => { if(session) load(); }, 15 * 60000);
+$('out').onclick = logout;
+if(session) load();
+</script>
+</body>
+</html>
